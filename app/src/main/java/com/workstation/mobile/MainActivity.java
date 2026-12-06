@@ -8,10 +8,13 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.text.InputType;
+import android.view.Display;
 import android.view.View;
+import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -33,10 +36,16 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsAnimationCompat;
 import androidx.core.view.WindowInsetsCompat;
+
+import java.util.List;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -44,6 +53,7 @@ public class MainActivity extends AppCompatActivity {
     private static final String KEY_SERVER_URL = "server_url";
     private static final String ACTION_SETTINGS = "com.workstation.mobile.ACTION_SETTINGS";
 
+    private View rootContainer;
     private WebView webView;
     private TopZoneSwipeRefreshLayout swipeRefresh;
     private ProgressBar progressBar;
@@ -55,6 +65,8 @@ public class MainActivity extends AppCompatActivity {
     private long lastBackPressedMs = 0L;
     private boolean pageHadError = false;
     private boolean pageLoaded = false;
+    private boolean imeAnimating = false;
+    private WindowInsetsCompat lastWindowInsets = null;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -81,14 +93,20 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        requestHighRefreshRate();
         LhyLightningBridge.applySavedSystemBarTheme(this);
         setContentView(R.layout.activity_main);
 
+        rootContainer = findViewById(R.id.rootContainer);
+        LhyLightningBridge.applySavedRootBackground(this, rootContainer);
         webView = findViewById(R.id.webView);
         swipeRefresh = findViewById(R.id.swipeRefresh);
         progressBar = findViewById(R.id.progressBar);
         errorLayout = findViewById(R.id.errorLayout);
         errorDetail = findViewById(R.id.errorDetail);
+
+        setupImeInsetsAnimation();
 
         Button btnRetry = findViewById(R.id.btnRetry);
         Button btnChangeUrl = findViewById(R.id.btnChangeUrl);
@@ -137,6 +155,7 @@ public class MainActivity extends AppCompatActivity {
 
     @SuppressLint("SetJavaScriptEnabled")
     private void setupWebView() {
+        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
@@ -286,6 +305,111 @@ public class MainActivity extends AppCompatActivity {
                 Toast.makeText(MainActivity.this, "下载失败：" + e.getMessage(), Toast.LENGTH_SHORT).show();
             }
         });
+    }
+
+    private void requestHighRefreshRate() {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+            Display display = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    ? getDisplay()
+                    : getWindowManager().getDefaultDisplay();
+            if (display == null) return;
+            Display.Mode current = display.getMode();
+            Display.Mode best = current;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                if (mode.getPhysicalWidth() == current.getPhysicalWidth()
+                        && mode.getPhysicalHeight() == current.getPhysicalHeight()
+                        && mode.getRefreshRate() > best.getRefreshRate()) {
+                    best = mode;
+                }
+            }
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            if (best != null && best.getRefreshRate() >= 60f) {
+                lp.preferredDisplayModeId = best.getModeId();
+                lp.preferredRefreshRate = best.getRefreshRate();
+                getWindow().setAttributes(lp);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void applyContainerInsets(WindowInsetsCompat insets) {
+        if (rootContainer == null || insets == null) return;
+        Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+        Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
+        int bottom = Math.max(sysBars.bottom, ime.bottom);
+        if (rootContainer.getPaddingLeft() != sysBars.left
+                || rootContainer.getPaddingTop() != sysBars.top
+                || rootContainer.getPaddingRight() != sysBars.right
+                || rootContainer.getPaddingBottom() != bottom) {
+            rootContainer.setPadding(sysBars.left, sysBars.top, sysBars.right, bottom);
+        }
+    }
+
+    private void notifyNativeImeAnim(final boolean active) {
+        if (!pageLoaded || webView == null) return;
+        webView.post(() -> webView.evaluateJavascript(
+                "(function(){try{if(window.__lhySetNativeImeAnim)window.__lhySetNativeImeAnim(" + (active ? "true" : "false") + ");}catch(e){}})()",
+                null
+        ));
+    }
+
+    private void setupImeInsetsAnimation() {
+        if (rootContainer == null) return;
+
+        ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (v, insets) -> {
+            lastWindowInsets = insets;
+            if (!imeAnimating) {
+                applyContainerInsets(insets);
+            }
+            return WindowInsetsCompat.CONSUMED;
+        });
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ViewCompat.setWindowInsetsAnimationCallback(
+                    rootContainer,
+                    new WindowInsetsAnimationCompat.Callback(
+                            WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+
+                        @Override
+                        public void onPrepare(@NonNull WindowInsetsAnimationCompat animation) {
+                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                imeAnimating = true;
+                                notifyNativeImeAnim(true);
+                            }
+                        }
+
+                        @NonNull
+                        @Override
+                        public WindowInsetsCompat onProgress(
+                                @NonNull WindowInsetsCompat insets,
+                                @NonNull List<WindowInsetsAnimationCompat> runningAnimations) {
+                            boolean hasIme = false;
+                            for (WindowInsetsAnimationCompat anim : runningAnimations) {
+                                if ((anim.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                    hasIme = true;
+                                    break;
+                                }
+                            }
+                            if (hasIme) {
+                                applyContainerInsets(insets);
+                            }
+                            return insets;
+                        }
+
+                        @Override
+                        public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
+                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                imeAnimating = false;
+                                notifyNativeImeAnim(false);
+                                WindowInsetsCompat current = ViewCompat.getRootWindowInsets(rootContainer);
+                                applyContainerInsets(current != null ? current : lastWindowInsets);
+                            }
+                        }
+                    }
+            );
+        }
+
+        ViewCompat.requestApplyInsets(rootContainer);
     }
 
     private boolean isImeVisible() {

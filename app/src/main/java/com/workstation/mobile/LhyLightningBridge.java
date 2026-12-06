@@ -14,6 +14,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
@@ -63,6 +64,25 @@ public class LhyLightningBridge {
         }
     }
 
+    public static void applySavedRootBackground(Activity activity, View rootContainer) {
+        if (activity == null || rootContainer == null) return;
+        SharedPreferences prefs = activity.getSharedPreferences("workstation_prefs", Context.MODE_PRIVATE);
+        String navHex = prefs.getString("sysbar_nav", "");
+        if (navHex == null || navHex.isEmpty()) {
+            navHex = prefs.getString("sysbar_status", "");
+        }
+        if (navHex != null && !navHex.isEmpty()) {
+            try {
+                int bg = Color.parseColor(navHex);
+                rootContainer.setBackgroundColor(bg);
+                Window window = activity.getWindow();
+                if (window != null) {
+                    window.getDecorView().setBackgroundColor(bg);
+                }
+            } catch (Exception ignored) {}
+        }
+    }
+
     public static void applySystemBarTheme(final Activity activity, final String statusHex, final String navHex, final boolean isDark, final boolean persist) {
         if (persist && statusHex != null && !statusHex.isEmpty()) {
             SharedPreferences prefs = activity.getSharedPreferences("workstation_prefs", Context.MODE_PRIVATE);
@@ -79,8 +99,15 @@ public class LhyLightningBridge {
                 if (statusHex != null && !statusHex.isEmpty()) {
                     window.setStatusBarColor(Color.parseColor(statusHex));
                 }
-                if (navHex != null && !navHex.isEmpty()) {
-                    window.setNavigationBarColor(Color.parseColor(navHex));
+                String effectiveNav = (navHex != null && !navHex.isEmpty()) ? navHex : statusHex;
+                if (effectiveNav != null && !effectiveNav.isEmpty()) {
+                    int navColor = Color.parseColor(effectiveNav);
+                    window.setNavigationBarColor(navColor);
+                    window.getDecorView().setBackgroundColor(navColor);
+                    View root = activity.findViewById(R.id.rootContainer);
+                    if (root != null) {
+                        root.setBackgroundColor(navColor);
+                    }
                 }
                 WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
                 if (ctrl != null) {
