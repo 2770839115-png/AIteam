@@ -48,8 +48,10 @@ public class MainActivity extends AppCompatActivity {
     private TextView errorDetail;
 
     private ValueCallback<Uri[]> filePathCallback;
+    private LhyLightningBridge lightningBridge;
     private long lastBackPressedMs = 0L;
     private boolean pageHadError = false;
+    private boolean pageLoaded = false;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -112,6 +114,9 @@ public class MainActivity extends AppCompatActivity {
             } else {
                 loadSavedServer(true);
             }
+            if (lightningBridge != null) {
+                lightningBridge.handleIncomingShareIntent(getIntent(), false);
+            }
         }
     }
 
@@ -121,6 +126,8 @@ public class MainActivity extends AppCompatActivity {
         setIntent(intent);
         if (ACTION_SETTINGS.equals(intent.getAction())) {
             showServerUrlDialog(false);
+        } else if (lightningBridge != null) {
+            lightningBridge.handleIncomingShareIntent(intent, pageLoaded);
         }
     }
 
@@ -145,11 +152,14 @@ public class MainActivity extends AppCompatActivity {
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
 
         webView.addJavascriptInterface(new WebAppBridge(), "WorkstationApp");
+        lightningBridge = new LhyLightningBridge(this, webView);
+        webView.addJavascriptInterface(lightningBridge, "LhyNative");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
                 pageHadError = false;
+                pageLoaded = false;
                 errorLayout.setVisibility(View.GONE);
                 progressBar.setVisibility(View.VISIBLE);
             }
@@ -160,6 +170,10 @@ public class MainActivity extends AppCompatActivity {
                 progressBar.setVisibility(View.GONE);
                 if (!pageHadError) {
                     errorLayout.setVisibility(View.GONE);
+                    pageLoaded = true;
+                    if (lightningBridge != null) {
+                        lightningBridge.flushPendingShare();
+                    }
                 }
             }
 
