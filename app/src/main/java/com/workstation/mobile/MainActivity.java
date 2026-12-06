@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.text.InputType;
 import android.view.View;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
@@ -34,6 +35,8 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -285,20 +288,69 @@ public class MainActivity extends AppCompatActivity {
         });
     }
 
+    private boolean isImeVisible() {
+        try {
+            WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+            return insets != null && insets.isVisible(WindowInsetsCompat.Type.ime());
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void hideSoftKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            View focusView = getCurrentFocus();
+            if (focusView == null) focusView = webView;
+            if (imm != null && focusView != null) {
+                imm.hideSoftInputFromWindow(focusView.getWindowToken(), 0);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void performDefaultBack() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            long now = System.currentTimeMillis();
+            if (now - lastBackPressedMs < 2000) {
+                finish();
+            } else {
+                lastBackPressedMs = now;
+                Toast.makeText(MainActivity.this, "再按一次退出 AI 团队", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
     private void setupBackNavigation() {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (webView.canGoBack()) {
-                    webView.goBack();
+                if (pageLoaded && webView != null) {
+                    webView.evaluateJavascript(
+                            "(function(){try{return window.__lhyHandleBackPress?String(window.__lhyHandleBackPress()||''):'';}catch(e){return '';}})()",
+                            value -> {
+                                String handled = value == null ? "" : value.replace("\"", "").trim();
+                                if ("modal".equals(handled) || "drawer".equals(handled)) {
+                                    return;
+                                }
+                                if ("keyboard".equals(handled)) {
+                                    hideSoftKeyboard();
+                                    return;
+                                }
+                                if (isImeVisible()) {
+                                    hideSoftKeyboard();
+                                    return;
+                                }
+                                performDefaultBack();
+                            }
+                    );
                 } else {
-                    long now = System.currentTimeMillis();
-                    if (now - lastBackPressedMs < 2000) {
-                        finish();
-                    } else {
-                        lastBackPressedMs = now;
-                        Toast.makeText(MainActivity.this, "再按一次退出 AI 团队", Toast.LENGTH_SHORT).show();
+                    if (isImeVisible()) {
+                        hideSoftKeyboard();
+                        return;
                     }
+                    performDefaultBack();
                 }
             }
         });
