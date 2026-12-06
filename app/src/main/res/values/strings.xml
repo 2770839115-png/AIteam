@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AI团队</string>
+    <string name="shortcut_server_short">服务器地址</string>
+    <string name="shortcut_server_long">修改工作站服务器地址</string>
+</resources>

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="edit_server_url"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_manage"
+        android:shortcutShortLabel="@string/shortcut_server_short"
+        android:shortcutLongLabel="@string/shortcut_server_long">
+        <intent
+            android:action="com.workstation.mobile.ACTION_SETTINGS"
+            android:targetPackage="com.workstation.mobile"
+            android:targetClass="com.workstation.mobile.MainActivity" />
+    </shortcut>
+</shortcuts>

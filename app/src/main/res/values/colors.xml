@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="status_bar_bg">#F7F8FA</color>
+    <color name="primary_accent">#6C63FF</color>
+    <color name="error_bg">#F7F8FA</color>
+    <color name="text_primary">#1F2329</color>
+    <color name="text_secondary">#646A73</color>
+</resources>

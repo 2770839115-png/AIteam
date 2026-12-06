@@ -1,0 +1,325 @@
+package com.workstation.mobile;
+
+import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.View;
+import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.appcompat.app.AlertDialog;
+import androidx.appcompat.app.AppCompatActivity;
+
+public class MainActivity extends AppCompatActivity {
+
+    private static final String PREFS_NAME = "workstation_prefs";
+    private static final String KEY_SERVER_URL = "server_url";
+    private static final String ACTION_SETTINGS = "com.workstation.mobile.ACTION_SETTINGS";
+
+    private WebView webView;
+    private TopZoneSwipeRefreshLayout swipeRefresh;
+    private ProgressBar progressBar;
+    private LinearLayout errorLayout;
+    private TextView errorDetail;
+
+    private ValueCallback<Uri[]> filePathCallback;
+    private long lastBackPressedMs = 0L;
+    private boolean pageHadError = false;
+
+    private final ActivityResultLauncher<Intent> fileChooserLauncher =
+            registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
+                if (filePathCallback == null) {
+                    return;
+                }
+                Uri[] results = null;
+                if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                    Intent data = result.getData();
+                    if (data.getClipData() != null) {
+                        int count = data.getClipData().getItemCount();
+                        results = new Uri[count];
+                        for (int i = 0; i < count; i++) {
+                            results[i] = data.getClipData().getItemAt(i).getUri();
+                        }
+                    } else if (data.getData() != null) {
+                        results = new Uri[]{data.getData()};
+                    }
+                }
+                filePathCallback.onReceiveValue(results);
+                filePathCallback = null;
+            });
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(R.layout.activity_main);
+
+        webView = findViewById(R.id.webView);
+        swipeRefresh = findViewById(R.id.swipeRefresh);
+        progressBar = findViewById(R.id.progressBar);
+        errorLayout = findViewById(R.id.errorLayout);
+        errorDetail = findViewById(R.id.errorDetail);
+
+        Button btnRetry = findViewById(R.id.btnRetry);
+        Button btnChangeUrl = findViewById(R.id.btnChangeUrl);
+
+        btnRetry.setOnClickListener(v -> loadSavedServer(true));
+        btnChangeUrl.setOnClickListener(v -> showServerUrlDialog(false));
+
+        swipeRefresh.setOnRefreshListener(() -> {
+            webView.clearCache(true);
+            String currentUrl = webView.getUrl();
+            if (currentUrl != null && !currentUrl.startsWith("about:")) {
+                webView.reload();
+            } else {
+                loadSavedServer(true);
+            }
+        });
+
+        setupWebView();
+        setupBackNavigation();
+
+        if (ACTION_SETTINGS.equals(getIntent().getAction())) {
+            showServerUrlDialog(false);
+        } else {
+            String savedUrl = getSavedUrl();
+            if (savedUrl.isEmpty()) {
+                showServerUrlDialog(true);
+            } else {
+                loadSavedServer(true);
+            }
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (ACTION_SETTINGS.equals(intent.getAction())) {
+            showServerUrlDialog(false);
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void setupWebView() {
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        // Always pull latest frontend assets when home PC updates
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+        CookieManager.getInstance().setAcceptCookie(true);
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
+
+        webView.addJavascriptInterface(new WebAppBridge(), "WorkstationApp");
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                pageHadError = false;
+                errorLayout.setVisibility(View.GONE);
+                progressBar.setVisibility(View.VISIBLE);
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                swipeRefresh.setRefreshing(false);
+                progressBar.setVisibility(View.GONE);
+                if (!pageHadError) {
+                    errorLayout.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request.isForMainFrame()) {
+                    pageHadError = true;
+                    swipeRefresh.setRefreshing(false);
+                    progressBar.setVisibility(View.GONE);
+                    String desc = error != null && error.getDescription() != null
+                            ? error.getDescription().toString()
+                            : "连接失败";
+                    errorDetail.setText("目标地址: " + getSavedUrl() + "\n原因: " + desc
+                            + "\n\n提示：请确认家里电脑已开机且 workstation 正在运行");
+                    errorLayout.setVisibility(View.VISIBLE);
+                }
+            }
+
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String saved = getSavedUrl();
+                if (!saved.isEmpty()) {
+                    Uri baseUri = Uri.parse(saved);
+                    if (baseUri.getHost() != null && baseUri.getHost().equalsIgnoreCase(uri.getHost())) {
+                        return false;
+                    }
+                }
+                if ("http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme())) {
+                    startActivity(new Intent(Intent.ACTION_VIEW, uri));
+                    return true;
+                }
+                return false;
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                progressBar.setProgress(newProgress);
+                if (newProgress >= 100) {
+                    progressBar.setVisibility(View.GONE);
+                }
+            }
+
+            @Override
+            public boolean onShowFileChooser(WebView webView, ValueCallback<Uri[]> filePathCallback,
+                                             FileChooserParams fileChooserParams) {
+                if (MainActivity.this.filePathCallback != null) {
+                    MainActivity.this.filePathCallback.onReceiveValue(null);
+                }
+                MainActivity.this.filePathCallback = filePathCallback;
+
+                Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("*/*");
+                if (fileChooserParams != null && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE) {
+                    intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                }
+                try {
+                    fileChooserLauncher.launch(Intent.createChooser(intent, "选择图片或文件"));
+                } catch (Exception e) {
+                    MainActivity.this.filePathCallback = null;
+                    Toast.makeText(MainActivity.this, "无法打开文件选择器", Toast.LENGTH_SHORT).show();
+                    return false;
+                }
+                return true;
+            }
+        });
+    }
+
+    private void setupBackNavigation() {
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (webView.canGoBack()) {
+                    webView.goBack();
+                } else {
+                    long now = System.currentTimeMillis();
+                    if (now - lastBackPressedMs < 2000) {
+                        finish();
+                    } else {
+                        lastBackPressedMs = now;
+                        Toast.makeText(MainActivity.this, "再按一次退出 AI 团队", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            }
+        });
+    }
+
+    private String getSavedUrl() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        return prefs.getString(KEY_SERVER_URL, "").trim();
+    }
+
+    private void saveUrl(String rawUrl) {
+        String url = rawUrl.trim();
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            url = "http://" + url;
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit().putString(KEY_SERVER_URL, url).apply();
+    }
+
+    private void loadSavedServer(boolean clearCacheFirst) {
+        String url = getSavedUrl();
+        if (url.isEmpty()) {
+            showServerUrlDialog(true);
+            return;
+        }
+        errorLayout.setVisibility(View.GONE);
+        if (clearCacheFirst) {
+            webView.clearCache(true);
+        }
+        webView.loadUrl(url);
+    }
+
+    private void showServerUrlDialog(boolean isFirstLaunch) {
+        EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        input.setHint("例如 https://你的域名 或 http://100.x.x.x:8787");
+        input.setText(getSavedUrl());
+        input.setSelection(input.getText().length());
+
+        int pad = (int) (20 * getResources().getDisplayMetrics().density);
+        LinearLayout container = new LinearLayout(this);
+        container.setOrientation(LinearLayout.VERTICAL);
+        container.setPadding(pad, pad / 2, pad, 0);
+        container.addView(input);
+
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle("设置工作站服务器地址")
+                .setMessage("输入家里电脑的固定域名或 Tailscale 地址。以后长按桌面应用图标可随时修改。")
+                .setView(container)
+                .setPositiveButton("保存并连接", (dialog, which) -> {
+                    String entered = input.getText().toString().trim();
+                    if (entered.isEmpty()) {
+                        Toast.makeText(this, "地址不能为空", Toast.LENGTH_SHORT).show();
+                        if (isFirstLaunch) {
+                            showServerUrlDialog(true);
+                        }
+                        return;
+                    }
+                    saveUrl(entered);
+                    loadSavedServer(true);
+                });
+
+        if (!isFirstLaunch) {
+            builder.setNegativeButton("取消", null);
+        } else {
+            builder.setCancelable(false);
+        }
+        builder.show();
+    }
+
+    public class WebAppBridge {
+        @JavascriptInterface
+        public void openSettings() {
+            runOnUiThread(() -> showServerUrlDialog(false));
+        }
+
+        @JavascriptInterface
+        public void reloadLatest() {
+            runOnUiThread(() -> loadSavedServer(true));
+        }
+    }
+}
