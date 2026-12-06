@@ -11,6 +11,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.Display;
 import android.view.View;
@@ -46,6 +47,7 @@ import androidx.core.view.WindowInsetsAnimationCompat;
 import androidx.core.view.WindowInsetsCompat;
 
 import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends AppCompatActivity {
 
@@ -66,7 +68,8 @@ public class MainActivity extends AppCompatActivity {
     private boolean pageHadError = false;
     private boolean pageLoaded = false;
     private boolean imeAnimating = false;
-    private WindowInsetsCompat lastWindowInsets = null;
+    private int imeNavBottomPx = 0;
+    private float lastReportedImeDp = -1f;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -114,15 +117,8 @@ public class MainActivity extends AppCompatActivity {
         btnRetry.setOnClickListener(v -> loadSavedServer(true));
         btnChangeUrl.setOnClickListener(v -> showServerUrlDialog(false));
 
-        swipeRefresh.setOnRefreshListener(() -> {
-            webView.clearCache(true);
-            String currentUrl = webView.getUrl();
-            if (currentUrl != null && !currentUrl.startsWith("about:")) {
-                webView.reload();
-            } else {
-                loadSavedServer(true);
-            }
-        });
+        swipeRefresh.setEnabled(false);
+        swipeRefresh.setOnRefreshListener(() -> swipeRefresh.setRefreshing(false));
 
         setupWebView();
         setupBackNavigation();
@@ -194,6 +190,7 @@ public class MainActivity extends AppCompatActivity {
                 if (!pageHadError) {
                     errorLayout.setVisibility(View.GONE);
                     pageLoaded = true;
+                    injectNativeImeFlag();
                     if (lightningBridge != null) {
                         lightningBridge.flushPendingShare();
                     }
@@ -332,82 +329,136 @@ public class MainActivity extends AppCompatActivity {
         } catch (Exception ignored) {}
     }
 
-    private void applyContainerInsets(WindowInsetsCompat insets) {
-        if (rootContainer == null || insets == null) return;
-        Insets sysBars = insets.getInsets(WindowInsetsCompat.Type.systemBars());
-        Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
-        int bottom = Math.max(sysBars.bottom, ime.bottom);
-        if (rootContainer.getPaddingLeft() != sysBars.left
-                || rootContainer.getPaddingTop() != sysBars.top
-                || rootContainer.getPaddingRight() != sysBars.right
-                || rootContainer.getPaddingBottom() != bottom) {
-            rootContainer.setPadding(sysBars.left, sysBars.top, sysBars.right, bottom);
+    private void evalImeJs(final String js) {
+        if (!pageLoaded || webView == null) return;
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            webView.evaluateJavascript(js, null);
+        } else {
+            webView.post(() -> {
+                if (webView != null) {
+                    webView.evaluateJavascript(js, null);
+                }
+            });
         }
     }
 
-    private void notifyNativeImeAnim(final boolean active) {
-        if (!pageLoaded || webView == null) return;
-        webView.post(() -> webView.evaluateJavascript(
-                "(function(){try{if(window.__lhySetNativeImeAnim)window.__lhySetNativeImeAnim(" + (active ? "true" : "false") + ");}catch(e){}})()",
-                null
-        ));
+    private void injectNativeImeFlag() {
+        if (webView == null) return;
+        webView.post(() -> {
+            if (webView == null) return;
+            float density = getResources().getDisplayMetrics().density;
+            float curDp = 0f;
+            try {
+                WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+                if (rootInsets != null) {
+                    int navBottom = rootInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
+                    int imeBottom = rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+                    curDp = Math.max(0f, (imeBottom - navBottom) / density);
+                }
+            } catch (Exception ignored) {}
+            lastReportedImeDp = curDp;
+            String dpStr = String.format(Locale.US, "%.2f", curDp);
+            webView.evaluateJavascript(
+                    "(function(){window.__LHY_NATIVE_IME__=true;if(window.__lhyDisableVvFallback)window.__lhyDisableVvFallback();if("
+                            + (curDp > 0.5f ? "true" : "false")
+                            + "&&window.__onNativeImeEnd)window.__onNativeImeEnd(" + dpStr + ");})();",
+                    null
+            );
+        });
     }
 
     private void setupImeInsetsAnimation() {
         if (rootContainer == null) return;
 
+        final float density = getResources().getDisplayMetrics().density;
+
+        // 1. 根容器只应用状态栏/导航栏安全区，绝不把 IME 传给 WebView（锁死 WebView 物理高度，彻底消除第 0 帧闪现）
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer, (v, insets) -> {
-            lastWindowInsets = insets;
-            if (!imeAnimating) {
-                applyContainerInsets(insets);
+            Insets sys = insets.getInsets(WindowInsetsCompat.Type.systemBars());
+            if (v.getPaddingLeft() != sys.left
+                    || v.getPaddingTop() != sys.top
+                    || v.getPaddingRight() != sys.right
+                    || v.getPaddingBottom() != sys.bottom) {
+                v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
             }
-            return WindowInsetsCompat.CONSUMED;
+            return new WindowInsetsCompat.Builder(insets)
+                    .setInsets(WindowInsetsCompat.Type.ime(), Insets.NONE)
+                    .build();
         });
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ViewCompat.setWindowInsetsAnimationCallback(
-                    rootContainer,
-                    new WindowInsetsAnimationCompat.Callback(
-                            WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+        // 2. 唯一键盘动画源：挂在 decorView 上逐帧计算「净抬升高度(dp)」推给前端
+        ViewCompat.setWindowInsetsAnimationCallback(
+                getWindow().getDecorView(),
+                new WindowInsetsAnimationCompat.Callback(
+                        WindowInsetsAnimationCompat.Callback.DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
 
-                        @Override
-                        public void onPrepare(@NonNull WindowInsetsAnimationCompat animation) {
-                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
-                                imeAnimating = true;
-                                notifyNativeImeAnim(true);
-                            }
-                        }
-
-                        @NonNull
-                        @Override
-                        public WindowInsetsCompat onProgress(
-                                @NonNull WindowInsetsCompat insets,
-                                @NonNull List<WindowInsetsAnimationCompat> runningAnimations) {
-                            boolean hasIme = false;
-                            for (WindowInsetsAnimationCompat anim : runningAnimations) {
-                                if ((anim.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
-                                    hasIme = true;
-                                    break;
-                                }
-                            }
-                            if (hasIme) {
-                                applyContainerInsets(insets);
-                            }
-                            return insets;
-                        }
-
-                        @Override
-                        public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
-                            if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
-                                imeAnimating = false;
-                                notifyNativeImeAnim(false);
-                                WindowInsetsCompat current = ViewCompat.getRootWindowInsets(rootContainer);
-                                applyContainerInsets(current != null ? current : lastWindowInsets);
-                            }
-                        }
+                    @Override
+                    public void onPrepare(@NonNull WindowInsetsAnimationCompat animation) {
+                        if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) == 0) return;
+                        imeAnimating = true;
+                        WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+                        imeNavBottomPx = rootInsets != null
+                                ? rootInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                                : 0;
                     }
-            );
-        }
+
+                    @NonNull
+                    @Override
+                    public WindowInsetsAnimationCompat.BoundsCompat onStart(
+                            @NonNull WindowInsetsAnimationCompat animation,
+                            @NonNull WindowInsetsAnimationCompat.BoundsCompat bounds) {
+                        if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                            WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+                            boolean isImeOpening = rootInsets != null && rootInsets.isVisible(WindowInsetsCompat.Type.ime());
+                            float targetLiftDp = isImeOpening
+                                    ? Math.max(0f, (bounds.getUpperBound().bottom - imeNavBottomPx) / density)
+                                    : 0f;
+                            evalImeJs(String.format(Locale.US,
+                                    "window.__onNativeImeStart && window.__onNativeImeStart(%s, %.2f);",
+                                    isImeOpening ? "true" : "false", targetLiftDp));
+                        }
+                        return bounds;
+                    }
+
+                    @NonNull
+                    @Override
+                    public WindowInsetsCompat onProgress(
+                            @NonNull WindowInsetsCompat insets,
+                            @NonNull List<WindowInsetsAnimationCompat> runningAnimations) {
+                        boolean hasIme = false;
+                        for (WindowInsetsAnimationCompat anim : runningAnimations) {
+                            if ((anim.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                                hasIme = true;
+                                break;
+                            }
+                        }
+                        if (hasIme) {
+                            int imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom;
+                            float liftDp = Math.max(0f, (imeBottom - imeNavBottomPx) / density);
+                            evalImeJs(String.format(Locale.US,
+                                    "window.__onNativeImeProgress && window.__onNativeImeProgress(%.2f);", liftDp));
+                        }
+                        return insets;
+                    }
+
+                    @Override
+                    public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
+                        if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) == 0) return;
+                        imeAnimating = false;
+                        WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
+                        int navBottom = rootInsets != null
+                                ? rootInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                                : imeNavBottomPx;
+                        int imeBottom = rootInsets != null
+                                ? rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                                : 0;
+                        float finalDp = Math.max(0f, (imeBottom - navBottom) / density);
+                        lastReportedImeDp = finalDp;
+                        evalImeJs(String.format(Locale.US,
+                                "window.__onNativeImeEnd && window.__onNativeImeEnd(%.2f);", finalDp));
+                    }
+                }
+        );
 
         ViewCompat.requestApplyInsets(rootContainer);
     }
@@ -450,16 +501,18 @@ public class MainActivity extends AppCompatActivity {
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
-                if (pageLoaded && webView != null) {
+                String curUrl = webView != null ? webView.getUrl() : null;
+                boolean canDispatchJs = webView != null && (pageLoaded || (curUrl != null && !curUrl.startsWith("about:")));
+                if (canDispatchJs) {
                     webView.evaluateJavascript(
                             "(function(){try{return window.__lhyHandleBackPress?String(window.__lhyHandleBackPress()||''):'';}catch(e){return '';}})()",
                             value -> {
                                 String handled = value == null ? "" : value.replace("\"", "").trim();
-                                if ("modal".equals(handled) || "drawer".equals(handled)) {
-                                    return;
-                                }
                                 if ("keyboard".equals(handled)) {
                                     hideSoftKeyboard();
+                                    return;
+                                }
+                                if (!handled.isEmpty() && !"null".equals(handled) && !"undefined".equals(handled)) {
                                     return;
                                 }
                                 if (isImeVisible()) {
@@ -554,6 +607,11 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public void reloadLatest() {
             runOnUiThread(() -> loadSavedServer(true));
+        }
+
+        @JavascriptInterface
+        public boolean isNativeImeEnabled() {
+            return true;
         }
     }
 }
