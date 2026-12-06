@@ -1,5 +1,8 @@
 package com.workstation.mobile;
 
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
@@ -10,12 +13,15 @@ import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.Looper;
 import android.text.InputType;
 import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
+import android.view.animation.PathInterpolator;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
@@ -38,13 +44,17 @@ import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsAnimationCompat;
+import androidx.core.view.WindowInsetsAnimationControlListenerCompat;
+import androidx.core.view.WindowInsetsAnimationControllerCompat;
 import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import java.util.List;
 import java.util.Locale;
@@ -70,6 +80,19 @@ public class MainActivity extends AppCompatActivity {
     private boolean imeAnimating = false;
     private int imeNavBottomPx = 0;
     private float lastReportedImeDp = -1f;
+
+    // 交互式线性键盘控制（Android 11+ WindowInsetsAnimationControllerCompat：位置+透明度 1:1 跟手、可停顿、可回退）
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private boolean imeScrubActive = false;
+    private boolean imeScrubSuppressCallback = false;
+    private boolean imeScrubStartingShown = true;
+    private float imeScrubRatio = 1f;
+    private WindowInsetsAnimationControllerCompat imeScrubController = null;
+    private CancellationSignal imeScrubCancelSignal = null;
+    private ValueAnimator imeScrubAnimator = null;
+    private Boolean imeScrubPendingFinish = null;
+    private int imeScrubPendingDurMs = 200;
+    private Runnable imeScrubTimeoutRunnable = null;
 
     private final ActivityResultLauncher<Intent> fileChooserLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(), result -> {
@@ -395,6 +418,7 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onPrepare(@NonNull WindowInsetsAnimationCompat animation) {
                         if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) == 0) return;
+                        if (imeScrubActive || imeScrubSuppressCallback) return;
                         imeAnimating = true;
                         WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
                         imeNavBottomPx = rootInsets != null
@@ -407,7 +431,8 @@ public class MainActivity extends AppCompatActivity {
                     public WindowInsetsAnimationCompat.BoundsCompat onStart(
                             @NonNull WindowInsetsAnimationCompat animation,
                             @NonNull WindowInsetsAnimationCompat.BoundsCompat bounds) {
-                        if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
+                        if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0
+                                && !imeScrubActive && !imeScrubSuppressCallback) {
                             WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
                             boolean isImeOpening = rootInsets != null && rootInsets.isVisible(WindowInsetsCompat.Type.ime());
                             float targetLiftDp = isImeOpening
@@ -425,6 +450,9 @@ public class MainActivity extends AppCompatActivity {
                     public WindowInsetsCompat onProgress(
                             @NonNull WindowInsetsCompat insets,
                             @NonNull List<WindowInsetsAnimationCompat> runningAnimations) {
+                        if (imeScrubActive || imeScrubSuppressCallback) {
+                            return insets;
+                        }
                         boolean hasIme = false;
                         for (WindowInsetsAnimationCompat anim : runningAnimations) {
                             if ((anim.getTypeMask() & WindowInsetsCompat.Type.ime()) != 0) {
@@ -444,6 +472,10 @@ public class MainActivity extends AppCompatActivity {
                     @Override
                     public void onEnd(@NonNull WindowInsetsAnimationCompat animation) {
                         if ((animation.getTypeMask() & WindowInsetsCompat.Type.ime()) == 0) return;
+                        if (imeScrubActive || imeScrubSuppressCallback) {
+                            imeAnimating = false;
+                            return;
+                        }
                         imeAnimating = false;
                         WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(getWindow().getDecorView());
                         int navBottom = rootInsets != null
@@ -481,6 +513,263 @@ public class MainActivity extends AppCompatActivity {
                 imm.hideSoftInputFromWindow(focusView.getWindowToken(), 0);
             }
         } catch (Exception ignored) {}
+    }
+
+    private void showSoftKeyboard() {
+        try {
+            View target = getCurrentFocus();
+            if (target == null) target = webView;
+            if (target != null) {
+                WindowInsetsControllerCompat wic = WindowCompat.getInsetsController(getWindow(), target);
+                if (wic != null) {
+                    wic.show(WindowInsetsCompat.Type.ime());
+                    return;
+                }
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+                }
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private static float clamp01(float v) {
+        if (Float.isNaN(v)) return 0f;
+        return Math.max(0f, Math.min(1f, v));
+    }
+
+    private void clearImeScrubTimeout() {
+        if (imeScrubTimeoutRunnable != null) {
+            mainHandler.removeCallbacks(imeScrubTimeoutRunnable);
+            imeScrubTimeoutRunnable = null;
+        }
+    }
+
+    private void cancelImeScrubAnimator() {
+        if (imeScrubAnimator != null) {
+            try {
+                imeScrubAnimator.cancel();
+            } catch (Exception ignored) {}
+            imeScrubAnimator = null;
+        }
+    }
+
+    private void applyImeScrubRatio(float ratio) {
+        if (imeScrubController == null
+                || !imeScrubController.isReady()
+                || imeScrubController.isFinished()
+                || imeScrubController.isCancelled()) {
+            return;
+        }
+        float r = clamp01(ratio);
+        Insets hidden = imeScrubController.getHiddenStateInsets();
+        Insets shown = imeScrubController.getShownStateInsets();
+        int bottom = Math.round(hidden.bottom + (shown.bottom - hidden.bottom) * r);
+        float fraction = imeScrubStartingShown ? (1f - r) : r;
+        // 高度与透明度严格同步线性联动：r=1 时 100% 展开且不透明，r=0 时 0% 高度且完全透明
+        imeScrubController.setInsetsAndAlpha(Insets.of(0, 0, 0, bottom), r, fraction);
+    }
+
+    private void finishImeScrubControllerNow(boolean keepOpen) {
+        clearImeScrubTimeout();
+        imeScrubAnimator = null;
+        imeScrubPendingFinish = null;
+        WindowInsetsAnimationControllerCompat ctrl = imeScrubController;
+        imeScrubController = null;
+        imeScrubCancelSignal = null;
+        imeScrubSuppressCallback = true;
+        if (ctrl != null && !ctrl.isFinished() && !ctrl.isCancelled()) {
+            try {
+                ctrl.finish(keepOpen);
+            } catch (Exception ignored) {}
+        }
+        imeScrubActive = false;
+        mainHandler.postDelayed(() -> imeScrubSuppressCallback = false, 60);
+    }
+
+    private void animateImeScrubFinish(final boolean keepOpen, int durationMs) {
+        cancelImeScrubAnimator();
+        clearImeScrubTimeout();
+        final float startR = clamp01(imeScrubRatio);
+        final float endR = keepOpen ? 1f : 0f;
+        int dur = Math.max(80, Math.min(360, durationMs));
+        if (Math.abs(endR - startR) < 0.01f) {
+            imeScrubRatio = endR;
+            applyImeScrubRatio(endR);
+            finishImeScrubControllerNow(keepOpen);
+            return;
+        }
+        ValueAnimator anim = ValueAnimator.ofFloat(startR, endR);
+        anim.setDuration(dur);
+        anim.setInterpolator(new PathInterpolator(0.2f, 0f, 0f, 1f));
+        final boolean[] cancelled = new boolean[]{false};
+        anim.addUpdateListener(a -> {
+            float v = (Float) a.getAnimatedValue();
+            imeScrubRatio = v;
+            applyImeScrubRatio(v);
+        });
+        anim.addListener(new AnimatorListenerAdapter() {
+            @Override
+            public void onAnimationCancel(Animator animation) {
+                cancelled[0] = true;
+            }
+
+            @Override
+            public void onAnimationEnd(Animator animation) {
+                if (!cancelled[0]) {
+                    imeScrubRatio = endR;
+                    applyImeScrubRatio(endR);
+                    finishImeScrubControllerNow(keepOpen);
+                }
+            }
+        });
+        imeScrubAnimator = anim;
+        anim.start();
+    }
+
+    private void beginInteractiveImeScrub(float initialRatio) {
+        cancelImeScrubAnimator();
+        clearImeScrubTimeout();
+        float r = clamp01(initialRatio);
+        imeScrubRatio = r;
+        imeScrubPendingFinish = null;
+
+        // 若已有活跃控制器（例如回弹中途再次抓住抽屉），直接无缝接管
+        if (imeScrubController != null
+                && imeScrubController.isReady()
+                && !imeScrubController.isFinished()
+                && !imeScrubController.isCancelled()) {
+            imeScrubActive = true;
+            applyImeScrubRatio(r);
+            return;
+        }
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R || webView == null) {
+            imeScrubActive = false;
+            return;
+        }
+
+        WindowInsetsControllerCompat wic = WindowCompat.getInsetsController(getWindow(), webView);
+        if (wic == null) {
+            imeScrubActive = false;
+            return;
+        }
+
+        if (imeScrubCancelSignal != null) {
+            try { imeScrubCancelSignal.cancel(); } catch (Exception ignored) {}
+        }
+        imeScrubCancelSignal = new CancellationSignal();
+        imeScrubStartingShown = isImeVisible();
+        imeScrubActive = true;
+
+        try {
+            wic.controlWindowInsetsAnimation(
+                    WindowInsetsCompat.Type.ime(),
+                    -1L,
+                    null,
+                    imeScrubCancelSignal,
+                    new WindowInsetsAnimationControlListenerCompat() {
+                        @Override
+                        public void onReady(@NonNull WindowInsetsAnimationControllerCompat controller, int types) {
+                            clearImeScrubTimeout();
+                            imeScrubController = controller;
+                            applyImeScrubRatio(imeScrubRatio);
+                            if (imeScrubPendingFinish != null) {
+                                boolean keep = imeScrubPendingFinish;
+                                int dur = imeScrubPendingDurMs;
+                                imeScrubPendingFinish = null;
+                                animateImeScrubFinish(keep, dur);
+                            }
+                        }
+
+                        @Override
+                        public void onFinished(@NonNull WindowInsetsAnimationControllerCompat controller) {
+                            if (imeScrubController == controller) {
+                                imeScrubController = null;
+                                imeScrubCancelSignal = null;
+                                imeScrubActive = false;
+                                imeScrubPendingFinish = null;
+                            }
+                        }
+
+                        @Override
+                        public void onCancelled(@Nullable WindowInsetsAnimationControllerCompat controller) {
+                            clearImeScrubTimeout();
+                            cancelImeScrubAnimator();
+                            if (imeScrubController == controller || imeScrubController == null) {
+                                imeScrubController = null;
+                                imeScrubCancelSignal = null;
+                                Boolean pending = imeScrubPendingFinish;
+                                imeScrubPendingFinish = null;
+                                imeScrubActive = false;
+                                if (pending != null) {
+                                    if (pending) showSoftKeyboard();
+                                    else hideSoftKeyboard();
+                                }
+                            }
+                        }
+                    }
+            );
+        } catch (Exception ignored) {
+            imeScrubActive = false;
+            imeScrubCancelSignal = null;
+        }
+    }
+
+    private void updateInteractiveImeScrub(float ratio) {
+        float r = clamp01(ratio);
+        imeScrubRatio = r;
+        if (imeScrubController != null
+                && imeScrubController.isReady()
+                && !imeScrubController.isFinished()
+                && !imeScrubController.isCancelled()) {
+            applyImeScrubRatio(r);
+        }
+    }
+
+    private void finishInteractiveImeScrub(boolean keepOpen, int durationMs) {
+        int dur = Math.max(80, Math.min(360, durationMs));
+        if (imeScrubController != null
+                && imeScrubController.isReady()
+                && !imeScrubController.isFinished()
+                && !imeScrubController.isCancelled()) {
+            animateImeScrubFinish(keepOpen, dur);
+        } else if (imeScrubActive) {
+            imeScrubPendingFinish = keepOpen;
+            imeScrubPendingDurMs = dur;
+            clearImeScrubTimeout();
+            imeScrubTimeoutRunnable = () -> {
+                imeScrubTimeoutRunnable = null;
+                if (imeScrubActive && imeScrubController == null) {
+                    if (imeScrubCancelSignal != null) {
+                        try { imeScrubCancelSignal.cancel(); } catch (Exception ignored) {}
+                        imeScrubCancelSignal = null;
+                    }
+                    imeScrubActive = false;
+                    imeScrubPendingFinish = null;
+                    if (keepOpen) showSoftKeyboard();
+                    else hideSoftKeyboard();
+                }
+            };
+            mainHandler.postDelayed(imeScrubTimeoutRunnable, 220);
+        } else {
+            if (keepOpen) {
+                if (!isImeVisible()) showSoftKeyboard();
+            } else {
+                hideSoftKeyboard();
+            }
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        clearImeScrubTimeout();
+        cancelImeScrubAnimator();
+        if (imeScrubCancelSignal != null) {
+            try { imeScrubCancelSignal.cancel(); } catch (Exception ignored) {}
+            imeScrubCancelSignal = null;
+        }
+        super.onDestroy();
     }
 
     private void performDefaultBack() {
@@ -612,6 +901,26 @@ public class MainActivity extends AppCompatActivity {
         @JavascriptInterface
         public boolean isNativeImeEnabled() {
             return true;
+        }
+
+        @JavascriptInterface
+        public boolean isInteractiveImeScrubSupported() {
+            return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R;
+        }
+
+        @JavascriptInterface
+        public void beginImeScrub(float initialRatio) {
+            runOnUiThread(() -> beginInteractiveImeScrub(initialRatio));
+        }
+
+        @JavascriptInterface
+        public void updateImeScrub(float ratio) {
+            runOnUiThread(() -> updateInteractiveImeScrub(ratio));
+        }
+
+        @JavascriptInterface
+        public void finishImeScrub(boolean keepOpen, int durationMs) {
+            runOnUiThread(() -> finishInteractiveImeScrub(keepOpen, durationMs));
         }
     }
 }
