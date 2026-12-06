@@ -78,6 +78,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        LhyLightningBridge.applySavedSystemBarTheme(this);
         setContentView(R.layout.activity_main);
 
         webView = findViewById(R.id.webView);

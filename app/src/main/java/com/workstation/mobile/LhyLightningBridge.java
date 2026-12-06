@@ -6,15 +6,21 @@ import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.OpenableColumns;
 import android.util.Base64;
+import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import android.widget.Toast;
+
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -40,6 +46,49 @@ public class LhyLightningBridge {
         if (cm != null) {
             cm.setPrimaryClip(ClipData.newPlainText("lhy_team", text != null ? text : ""));
         }
+    }
+
+    @JavascriptInterface
+    public void setSystemBarTheme(final String statusHex, final String navHex, final boolean isDark) {
+        applySystemBarTheme(activity, statusHex, navHex, isDark, true);
+    }
+
+    public static void applySavedSystemBarTheme(Activity activity) {
+        SharedPreferences prefs = activity.getSharedPreferences("workstation_prefs", Context.MODE_PRIVATE);
+        String statusHex = prefs.getString("sysbar_status", "");
+        String navHex = prefs.getString("sysbar_nav", "");
+        if (statusHex != null && !statusHex.isEmpty()) {
+            boolean isDark = prefs.getBoolean("sysbar_dark", false);
+            applySystemBarTheme(activity, statusHex, (navHex != null && !navHex.isEmpty()) ? navHex : statusHex, isDark, false);
+        }
+    }
+
+    public static void applySystemBarTheme(final Activity activity, final String statusHex, final String navHex, final boolean isDark, final boolean persist) {
+        if (persist && statusHex != null && !statusHex.isEmpty()) {
+            SharedPreferences prefs = activity.getSharedPreferences("workstation_prefs", Context.MODE_PRIVATE);
+            prefs.edit()
+                    .putString("sysbar_status", statusHex)
+                    .putString("sysbar_nav", (navHex != null && !navHex.isEmpty()) ? navHex : statusHex)
+                    .putBoolean("sysbar_dark", isDark)
+                    .apply();
+        }
+        activity.runOnUiThread(() -> {
+            try {
+                Window window = activity.getWindow();
+                if (window == null) return;
+                if (statusHex != null && !statusHex.isEmpty()) {
+                    window.setStatusBarColor(Color.parseColor(statusHex));
+                }
+                if (navHex != null && !navHex.isEmpty()) {
+                    window.setNavigationBarColor(Color.parseColor(navHex));
+                }
+                WindowInsetsControllerCompat ctrl = WindowCompat.getInsetsController(window, window.getDecorView());
+                if (ctrl != null) {
+                    ctrl.setAppearanceLightStatusBars(!isDark);
+                    ctrl.setAppearanceLightNavigationBars(!isDark);
+                }
+            } catch (Exception ignored) {}
+        });
     }
 
     @JavascriptInterface
