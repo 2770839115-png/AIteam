@@ -145,6 +145,9 @@ public class MainActivity extends AppCompatActivity {
 
         setupWebView();
         setupBackNavigation();
+        if (lightningBridge != null) {
+            lightningBridge.requestInitialPermissionsIfNeeded();
+        }
 
         if (ACTION_SETTINGS.equals(getIntent().getAction())) {
             showServerUrlDialog(false);
@@ -158,6 +161,14 @@ public class MainActivity extends AppCompatActivity {
             if (lightningBridge != null) {
                 lightningBridge.handleIncomingShareIntent(getIntent(), false);
             }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (lightningBridge != null) {
+            lightningBridge.onPermissionsResult(requestCode, grantResults);
         }
     }
 
