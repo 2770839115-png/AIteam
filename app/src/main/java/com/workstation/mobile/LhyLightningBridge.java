@@ -246,6 +246,51 @@ public class LhyLightningBridge {
         });
     }
 
+    @JavascriptInterface
+    public String listLocalDownloads() {
+        JSONArray result = new JSONArray();
+        Cursor cursor = null;
+        try {
+            Uri collection = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q)
+                    ? MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    : MediaStore.Files.getContentUri("external");
+            String[] projection = new String[]{
+                    MediaStore.MediaColumns._ID,
+                    MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE,
+                    MediaStore.MediaColumns.DATE_MODIFIED
+            };
+            String sortOrder = MediaStore.MediaColumns.DATE_MODIFIED + " DESC";
+            cursor = activity.getContentResolver().query(collection, projection, null, null, sortOrder);
+            if (cursor != null) {
+                int idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID);
+                int nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME);
+                int sizeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.SIZE);
+                int dateCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_MODIFIED);
+                int count = 0;
+                while (cursor.moveToNext() && count < 100) {
+                    String name = cursor.getString(nameCol);
+                    if (name == null || name.isEmpty()) continue;
+                    long id = cursor.getLong(idCol);
+                    String contentUri = ContentUris.withAppendedId(collection, id).toString();
+                    JSONObject obj = new JSONObject();
+                    obj.put("name", name);
+                    obj.put("size", cursor.getLong(sizeCol));
+                    obj.put("mtime", cursor.getLong(dateCol) * 1000L);
+                    obj.put("uri", contentUri);
+                    result.put(obj);
+                    count++;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                try { cursor.close(); } catch (Exception ignored) {}
+            }
+        }
+        return result.toString();
+    }
+
     public boolean hasGalleryPermission() {
         String perm = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU)
                 ? Manifest.permission.READ_MEDIA_IMAGES
